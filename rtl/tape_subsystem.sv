@@ -10,9 +10,8 @@
 // - C1530 player instance
 // - tape counter video overlay
 //
-// The actual SDRAM read port remains owned by c64.sv.  This module exposes
-// tap_play_addr; c64.sv keeps using that address for the existing SDRAM TAP
-// prefetch cycle and feeds the returned byte back through sdram_data.
+// c64.sv supplies the memory port. Chameleon96 accepts bytes on a DDR
+// handshake. The original SDRAM target uses fixed I/O cycle timing.
 // ============================================================================
 
 module tape_subsystem (
@@ -26,14 +25,22 @@ module tape_subsystem (
 	// TAP download/ioctl stream
 	input         ioctl_download,
 	input         ioctl_wr,
-	input  [24:0] ioctl_addr,
 	input   [7:0] ioctl_data,
 	input         load_tap,
 	output        ioctl_wait,
 
-	// Existing SDRAM TAP prefetch timing/data from top-level
+`ifdef MISTER_CHAMELEON96
+	input  [26:0] ioctl_addr,
+	output        tap_store,
+	input         tap_store_wait,
+	output        tap_fetch,
+	input         tap_fetch_valid,
+	input   [7:0] tap_fetch_data,
+`else
+	input  [24:0] ioctl_addr,
 	input         io_cycle,
 	input   [7:0] sdram_data,
+`endif
 
 	// OSD/key transport controls. Inputs are pulses except counter_enable.
 	input         cmd_play,
@@ -65,17 +72,58 @@ module tape_subsystem (
 
 wire       tap_download = ioctl_download & load_tap;
 wire       tap_reset;
+reg        tape_end;
 wire       tap_at_end;
 
 reg        tap_ready_gated;
 wire       tap_ready;
 
 reg [24:0] tap_play_addr_r;
+reg         old_tap_download;
+wire        tap_download_start = ~old_tap_download & tap_download;
+wire        tap_done = old_tap_download & ~tap_download;
+wire        tap_scanner_wait;
+
+`ifdef MISTER_CHAMELEON96
+// Keep the full HPS offset until the 16 MiB limit has been checked.
+// Reject a discontinuous or oversized image instead of wrapping a write
+// or letting the scanner build a map for bytes that were never stored.
+reg  [24:0] tap_size = 0;
+reg         rejected = 0;
+wire [24:0] next_offset = tap_download_start ? 25'd0 : tap_size;
+wire        in_range = !next_offset[24] && ioctl_addr == {2'd0, next_offset};
+wire        tap_byte = tap_download && ioctl_wr && reset_n && !cmd_unload &&
+                       (tap_download_start || !rejected) && in_range && !tap_store_wait;
+assign tap_store = tap_byte;
+assign ioctl_wait = tap_download && (tap_scanner_wait || tap_byte || tap_store_wait);
+
+always @(posedge clk) begin
+	if (!reset_n || cmd_unload || tape_end) begin
+		tap_size <= 0;
+		rejected <= 0;
+	end else if (tap_download) begin
+		if (tap_download_start) begin
+			tap_size <= 0;
+			rejected <= 0;
+		end
+		if (tap_byte) tap_size <= next_offset + 1'd1;
+		else if (ioctl_wr) rejected <= 1;
+	end
+end
+
+// The non-showahead FIFO needs one byte of look-ahead after the payload.
+wire [24:0] tap_last_addr_r = (!rejected && tap_size > 25'd20) ? tap_size + 1'd1 : 25'd0;
+wire scanner_reset_n = reset_n && !tape_end && !cmd_unload && (tap_download || (|tap_last_addr_r));
+`else
 reg [24:0] tap_last_addr_r;
+wire tap_byte = ioctl_wr & load_tap;
+wire scanner_reset_n = reset_n & ~tape_end & ~cmd_unload;
+assign ioctl_wait = tap_download & tap_scanner_wait;
+`endif
 assign tap_play_addr = tap_play_addr_r;
 assign tap_last_addr = tap_last_addr_r;
 
-assign tap_reset  = ~reset_n | tap_download | cmd_unload | !tap_last_addr_r | tape_end;
+assign tap_reset  = ~reset_n | tap_download | cmd_unload | !(|tap_last_addr_r) | tape_end;
 assign tap_loaded = (|tap_last_addr_r) && tap_ready_gated; // keep mounted at end-of-tape
 assign tap_at_end = tap_loaded && (tap_play_addr_r >= tap_last_addr_r);
 
@@ -84,10 +132,10 @@ always @(posedge clk) begin
 	else           tap_ready_gated <= tap_ready;
 end
 
-// TAP version is needed by c1530 while playing back from SDRAM.
+// Capture the version from the same byte stream as the scanner.
 reg [1:0] tap_version;
 always @(posedge clk) begin
-	if (ioctl_wr && load_tap && ioctl_addr == 25'd12) begin
+	if (tap_byte && ioctl_addr == 12) begin
 		tap_version <= ioctl_data[1:0];
 	end
 end
@@ -102,24 +150,18 @@ reg  [12:0] tap_map_rdaddr;
 reg         tap_map_update;
 reg         tap_map_update_d;
 
-reg         old_tap_download;
-wire        tap_download_start = ~old_tap_download & tap_download;
-wire        tap_done = old_tap_download & ~tap_download;
-wire        tap_scanner_wait;
-
 always @(posedge clk) begin
 	if (!reset_n) old_tap_download <= 1'b0;
 	else          old_tap_download <= tap_download;
 end
-assign ioctl_wait = tap_download & tap_scanner_wait;
 
 tap_scanner #(.THRESH_BASE(2693), .THRESH_INC(6), .ABS_MAX(8191), .MAP_AW(13)) tap_scanner
 (
 	.clk(clk),
-	.reset_n(reset_n & ~tape_end & ~cmd_unload),
+	.reset_n(scanner_reset_n),
 	.start(tap_download_start),
-	.tap_wr(ioctl_wr & load_tap),
-	.tap_addr(ioctl_addr),
+	.tap_wr(tap_byte),
+	.tap_addr(ioctl_addr[24:0]),
 	.tap_data(ioctl_data),
 	.tap_done(tap_done),
 	.map_wr(tap_map_wr),
@@ -181,13 +223,48 @@ tape_counter #(.ABS_MAX(8191)) tape_counter
 // Pulses used to keep the C1530 FIFO aligned with seek operations.
 reg        tape_seek_reset = 1'b0;
 
-reg  [1:0] tap_wrreq;
 wire       tap_wrfull;
-reg        tape_end;
+`ifdef MISTER_CHAMELEON96
+// Advance only when the FIFO samples the requested byte. Generate the
+// final look-ahead locally, including for a full 16 MiB image.
+wire padding = tap_play_addr_r == tap_size;
+wire feed = tap_loaded && !tap_reset && !tape_winding && !tap_map_update &&
+            !tap_map_update_d && !tape_seek_reset && !tap_wrfull && !tap_at_end;
+assign tap_fetch = feed && !padding;
+wire       fifo_write = feed && (padding || tap_fetch_valid);
+wire [7:0] fifo_data = padding ? 8'd0 : tap_fetch_data;
+wire       advance = fifo_write;
+localparam [24:0] SEEK_BACK = 25'd20;
+
+// Counting reel steps can indicate the end before a short tape even
+// starts. Wait until the last byte reached the FIFO and playback finished
+// or the motor actually stopped.
+reg prev_motor_off;
+always @(posedge clk) prev_motor_off <= cass_run;
+wire auto_end = tap_at_end && !tape_winding &&
+                (cass_finish || (cass_run && !prev_motor_off));
+`else
+// Original SDRAM feeder. Its write strobe is pipelined by two clocks,
+// with one more byte queued than on the DDR path when seeking.
+reg  [1:0] tap_wrreq;
+reg        io_cycleD, read_cyc;
+wire       fifo_write = tap_wrreq[1];
+wire [7:0] fifo_data = sdram_data;
+wire       advance = io_cycle && io_cycleD && read_cyc && !tape_winding;
+localparam [24:0] SEEK_BACK = 25'd21;
+wire auto_end = (cass_run && (tc_abs_count >= tap_map_max - 5'd5)) ||
+                ((tc_abs_count + 1'b1 >= tap_map_max) && !cass_sense);
 
 always @(posedge clk) begin
-	reg io_cycleD;
-	reg read_cyc;
+	io_cycleD <= io_cycle;
+	tap_wrreq <= {tap_wrreq[0], advance && !tap_reset};
+	if (tap_reset) tap_last_addr_r <= tap_download ? ioctl_addr + 2'd2 : 25'd0;
+	if (tap_reset || tape_winding || advance) read_cyc <= 1'b0;
+	else if (!io_cycle && io_cycleD && !tap_wrfull && tap_loaded && !tap_at_end) read_cyc <= 1'b1;
+end
+`endif
+
+always @(posedge clk) begin
 	reg cmd_ff_d, cmd_rew_d, cmd_play_d, cmd_stop_d;
 	
 	cmd_ff_d <= cmd_ff;
@@ -195,18 +272,13 @@ always @(posedge clk) begin
 	cmd_play_d <= cmd_play;
 	cmd_stop_d <= cmd_stop;
 
-	io_cycleD <= io_cycle;
-	tap_wrreq <= tap_wrreq << 1;
 	tap_map_update_d <= tap_map_update;
 	tap_map_update <= 1'b0;
 	tape_seek_reset <= 1'b0;
 
 	if (tap_reset) begin
-		// c1530 requires one more byte at the end due to FIFO early check.
-		tap_last_addr_r <= tap_download ? ioctl_addr + 2'd2 : 25'd0;
 		tap_play_addr_r <= 25'd0;
 		cass_sense      <= tape_autoplay_off | ~tap_download;
-		read_cyc        <= 1'b0;
 		tape_ff         <= 1'b0;
 		tape_rew        <= 1'b0;
 		tap_map_rdaddr  <= 13'd0;
@@ -240,12 +312,9 @@ always @(posedge clk) begin
 		if (tape_ff  && (tc_abs_count + 1'b1 >= tap_map_max)) tape_ff  <= 1'b0;
 		if (tape_rew && !tc_abs_count) tape_rew <= 1'b0;
 		
-		// motor turned off near the end -> unload
-		if (!tape_autounload_off && cass_run && (tc_abs_count >= tap_map_max - 5'd5)) tape_end <= 1;
-		if (!tape_autounload_off && (tc_abs_count + 1'b1 >= tap_map_max) && !cass_sense) tape_end <= 1;
+		if (!tape_autounload_off && auto_end) tape_end <= 1;
 
 		if (tape_winding) begin
-			read_cyc <= 1'b0;
 			if (tc_wind_step) begin
 				if (tape_ff && (tc_abs_count + 1'b1 < tap_map_max)) begin
 					tap_map_rdaddr <= tc_abs_count + 1'b1;
@@ -255,23 +324,11 @@ always @(posedge clk) begin
 					tap_map_update <= 1'b1;
 				end
 			end
-		end else begin
-			// Normal playback.  c64.sv already points the SDRAM TAP prefetch at
-			// tap_play_addr_r; sdram_data is valid on the matching later phase.
-			if (~io_cycle & io_cycleD & ~tap_wrfull & tap_loaded & ~tap_at_end) read_cyc <= 1'b1;
-			if (io_cycle & io_cycleD & read_cyc) begin
-				tap_play_addr_r <= tap_play_addr_r + 1'b1;
-				read_cyc <= 1'b0;
-				tap_wrreq[0] <= 1'b1;
-			end
-		end
+		end else if (advance) tap_play_addr_r <= tap_play_addr_r + 1'b1;
 
-		// BRAM read latency compensation. c1530 always skips the 20-byte TAP
-		// header after a restart, and the SDRAM prefetch has already queued the
-		// next byte when the seek reset is asserted. Seek the feeder 21 bytes before
-		// the mapped token so playback resumes at the requested safe offset.
+		// Restart the FIFO before the token selected by the seek map.
 		if (tap_map_update_d) begin
-			tap_play_addr_r <= (tap_map_rddata > 25'd21) ? (tap_map_rddata - 25'd21) : 25'd0;
+			tap_play_addr_r <= (tap_map_rddata > SEEK_BACK) ? (tap_map_rddata - SEEK_BACK) : 25'd0;
 			tape_seek_reset <= 1'b1;
 		end
 	end
@@ -283,8 +340,8 @@ c1530 c1530
 	.restart_tape(tap_reset | tape_seek_reset),
 	.wav_mode(1'b0),
 	.tap_version(tap_version),
-	.host_tap_in(sdram_data),
-	.host_tap_wrreq(tap_wrreq[1]),
+	.host_tap_in(fifo_data),
+	.host_tap_wrreq(fifo_write),
 	.tap_fifo_wrfull(tap_wrfull),
 	.tap_fifo_error(cass_finish),
 	.cass_read(cass_read),

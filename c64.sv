@@ -55,12 +55,17 @@ wire [63:0] drv_ddram_din;
 wire [7:0]  drv_ddram_be;
 
 assign DDRAM_CLK      = clk_sys;
+wire drv_ddram_busy, drv_ddram_ready;
+`ifndef MISTER_CHAMELEON96
+assign drv_ddram_busy  = DDRAM_BUSY;
+assign drv_ddram_ready = DDRAM_DOUT_READY;
 assign DDRAM_BURSTCNT = drv_ddram_burstcnt;
 assign DDRAM_ADDR     = drv_ddram_addr;
 assign DDRAM_RD       = drv_ddram_rd;
 assign DDRAM_WE       = drv_ddram_we;
 assign DDRAM_DIN      = drv_ddram_din;
 assign DDRAM_BE       = drv_ddram_be;
+`endif
 assign {SD_SCK, SD_MOSI, SD_CS} = 'Z;
 
 assign LED_DISK   = 0;
@@ -378,13 +383,20 @@ wire        forced_scandoubler;
 
 wire        ioctl_wr;
 wire        ioctl_rd;
-wire [24:0] ioctl_addr;
+wire [26:0] ioctl_byte_addr;
+wire [24:0] ioctl_addr = ioctl_byte_addr[24:0];
 wire  [7:0] ioctl_data;
 wire  [7:0] ioctl_din;
 wire  [7:0] ioctl_index;
 wire        ioctl_download;
 wire        ioctl_upload;
 wire        tape_ioctl_wait;
+`ifdef MISTER_CHAMELEON96
+// A pending cassette transfer may throttle the file channel only.
+wire        wait_tape = HPS_BUS[35] && tape_ioctl_wait;
+`else
+wire        wait_tape = tape_ioctl_wait;
+`endif
 wire [31:0] ioctl_file_ext;
 
 wire [31:0] sd_lba[2];
@@ -458,14 +470,14 @@ hps_io #(.CONF_STR(CONF_STR), .VDNUM(2), .BLKSZ(1)) hps_io
 	.ioctl_index(ioctl_index),
 	.ioctl_file_ext(ioctl_file_ext),
 	.ioctl_wr(ioctl_wr),
-	.ioctl_addr(ioctl_addr),
+	.ioctl_addr(ioctl_byte_addr),
 	.ioctl_dout(ioctl_data),
 	.ioctl_upload_req(ezfl_save),
 	.ioctl_upload_index(ezfl_idx),
 	.ioctl_upload(ioctl_upload),
 	.ioctl_din(ioctl_din),
 	.ioctl_rd(ioctl_rd),
-	.ioctl_wait(ioctl_req_wr|ioctl_req_rd|reset_wait|tape_ioctl_wait)
+	.ioctl_wait(ioctl_req_wr|ioctl_req_rd|reset_wait|wait_tape)
 );
 
 wire load_prg   = ioctl_index == 'h01;
@@ -699,7 +711,9 @@ reg        io_cycle_we;
 reg [24:0] io_cycle_addr;
 reg  [7:0] io_cycle_data;
 
+`ifndef MISTER_CHAMELEON96
 localparam TAP_ADDR = 25'h0400000;
+`endif
 localparam REU_ADDR = 25'h1000000;
 localparam CRT_ADDR = 25'h0200000;
 
@@ -726,9 +740,15 @@ always @(posedge clk_sys) begin
 	cart_hdr_wr <= 0;
 	
 	if (~io_cycle & io_cycleD) begin
+`ifdef MISTER_CHAMELEON96
+		// No speculative TAP cycles on PSRAM. Keep the existing slots
+		// for cartridge readback, file writes and RAM initialization.
+		io_cycle_ce <= ioctl_req_wr | ioctl_req_rd;
+`else
 		io_cycle_ce <= 1;
-		io_cycle_we <= 0;
 		io_cycle_addr <= tap_play_addr + TAP_ADDR;
+`endif
+		io_cycle_we <= 0;
 		if (ioctl_req_wr) begin
 			ioctl_req_wr <= 0;
 			io_cycle_we <= 1;
@@ -798,10 +818,12 @@ always @(posedge clk_sys) begin
 			end
 		end
 		
+`ifndef MISTER_CHAMELEON96
 		if (load_tap) begin
 			if (ioctl_addr == 0)  ioctl_load_addr <= TAP_ADDR;
 			ioctl_req_wr <= 1;
 		end
+`endif
 
 		if (load_reu) begin
 			if (ioctl_addr == 0) ioctl_load_addr <= REU_ADDR;
@@ -1310,11 +1332,11 @@ iec_drive iec_drive
 	.rom_wr(((load_rom && ioctl_addr[16:14]) || load_c1581) && ioctl_download && ioctl_wr),
 	.rom_std(status[14]),
 
-	.DDRAM_BUSY(DDRAM_BUSY),
+	.DDRAM_BUSY(drv_ddram_busy),
 	.DDRAM_BURSTCNT(drv_ddram_burstcnt),
 	.DDRAM_ADDR(drv_ddram_addr),
 	.DDRAM_DOUT(DDRAM_DOUT),
-	.DDRAM_DOUT_READY(DDRAM_DOUT_READY),
+	.DDRAM_DOUT_READY(drv_ddram_ready),
 	.DDRAM_RD(drv_ddram_rd),
 	.DDRAM_WE(drv_ddram_we),
 	.DDRAM_DIN(drv_ddram_din),
@@ -1488,7 +1510,7 @@ always @(posedge clk_sys) begin
         dbg_wait_data <= 1;
 		end
 
-		if (DDRAM_DOUT_READY && dbg_wait_data) begin
+		if (drv_ddram_ready && dbg_wait_data) begin
 			dbg_ddram_data <= DDRAM_DOUT;
 			dbg_out_addr   <= dbg_ddram_addr;
 			dbg_valid      <= 1;
@@ -1782,6 +1804,44 @@ wire [24:0] tap_last_addr;
 
 wire [2:0] tape_ovl_color;
 
+`ifdef MISTER_CHAMELEON96
+wire tap_store, tap_store_wait, tap_fetch, tap_fetch_valid;
+wire [7:0] tap_fetch_data;
+
+// Only ram1 is exposed to the core. Share it with the GCR drive arbiter.
+ch96_tap_ddr tap_ddr
+(
+	.clk(clk_sys),
+	.store(tap_store),
+	.store_addr(ioctl_byte_addr[23:0]),
+	.store_data(ioctl_data),
+	.store_wait(tap_store_wait),
+	.fetch(tap_fetch),
+	.fetch_addr(tap_play_addr[23:0]),
+	.fetch_data(tap_fetch_data),
+	.fetch_valid(tap_fetch_valid),
+
+	.drv_ddram_burstcnt(drv_ddram_burstcnt),
+	.drv_ddram_addr(drv_ddram_addr),
+	.drv_ddram_rd(drv_ddram_rd),
+	.drv_ddram_we(drv_ddram_we),
+	.drv_ddram_din(drv_ddram_din),
+	.drv_ddram_be(drv_ddram_be),
+	.drv_ddram_busy(drv_ddram_busy),
+	.drv_ddram_ready(drv_ddram_ready),
+
+	.DDRAM_BUSY(DDRAM_BUSY),
+	.DDRAM_DOUT(DDRAM_DOUT),
+	.DDRAM_DOUT_READY(DDRAM_DOUT_READY),
+	.DDRAM_BURSTCNT(DDRAM_BURSTCNT),
+	.DDRAM_ADDR(DDRAM_ADDR),
+	.DDRAM_RD(DDRAM_RD),
+	.DDRAM_WE(DDRAM_WE),
+	.DDRAM_DIN(DDRAM_DIN),
+	.DDRAM_BE(DDRAM_BE)
+);
+`endif
+
 tape_subsystem tape
 (
 	.clk(clk_sys),
@@ -1793,13 +1853,22 @@ tape_subsystem tape
 
 	.ioctl_download(ioctl_download),
 	.ioctl_wr(ioctl_wr),
-	.ioctl_addr(ioctl_addr),
 	.ioctl_data(ioctl_data),
 	.load_tap(load_tap),
 	.ioctl_wait(tape_ioctl_wait),
 
+`ifdef MISTER_CHAMELEON96
+	.ioctl_addr(ioctl_byte_addr),
+	.tap_store(tap_store),
+	.tap_store_wait(tap_store_wait),
+	.tap_fetch(tap_fetch),
+	.tap_fetch_valid(tap_fetch_valid),
+	.tap_fetch_data(tap_fetch_data),
+`else
+	.ioctl_addr(ioctl_addr),
 	.io_cycle(io_cycle),
 	.sdram_data(sdram_data),
+`endif
 
 	.cmd_play(status[7] | tape_play),
 	.cmd_stop(status[95] | tape_key_stop),

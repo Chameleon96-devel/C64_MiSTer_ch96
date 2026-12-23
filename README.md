@@ -85,6 +85,20 @@ In OSD->Hardware page you can choose Boot Cartridge, so every time a core is loa
 ### C1530 and tape support
 In OSD->Load *.TAP and choose a TAP file. When a TAP is mounted, on OSD all the commands for managing the C1530 will appear and the keyboard shortcuts will also be enabled. For show counter on display (HDMI and CRT), enable Tape Counter on OSD and save settings. 
 
+#### Chameleon96 tape storage
+
+The `C64_ch96` project accepts sequential TAP images up to **16 MiB**, including the 20-byte header. An oversized upload or a gap in its byte offsets leaves the tape unmounted. Use a Chameleon96 system image that reserves the upper 256 MiB of DDR for MiSTer.
+
+| DDR byte range (inclusive) | Use |
+|---|---|
+| `0x1B800000–0x1B9FFFFF` | Drive 8 GCR data |
+| `0x1BA00000–0x1BBFFFFF` | Drive 9 GCR data |
+| `0x1BC00000–0x1CBFFFFF` | TAP image |
+| `0x1D000000–0x1E7B7FFF` | HPS framebuffer |
+| `0x1E800000–0x1FFFFFFF` | Video scaler |
+
+The drives and tape share the 64-bit `ram1` port. TAP byte offset `n` selects word `0x03780000 + (n >> 3)` and byte lane `n & 7`. The bridge finishes each drive burst before issuing a tape command. Playback waits for a matching word before feeding the C1530 FIFO. The DE10-Nano project retains its SDRAM tape buffer.
+
 ### Parallel Cable
 
 A parallel disk cable allows much faster loading with DolphinDOS or SpeedDOS. The cable, RS232 modems, and extra joystick adapters share the C64 User Port, so they generally cannot use it at the same time. The core has a smart auto mode, which allows limited sharing: select **OSD->Drives->Parallel Cable** to control how the disk cable shares the C64 User Port with RS232 and extra joysticks:

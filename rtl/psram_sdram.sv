@@ -22,7 +22,7 @@
 // and never touch either PSRAM chip.
 //
 // Mapping for everything else (2 x 8 MiB):
-//   chip 1 = addr[24]=1 REU high byte plane, CPU prefetch, cart/REU/TAP traffic
+//   chip 1 = addr[24]=1 REU high byte plane, CPU prefetch, cart/REU traffic
 //   chip 2 = VIC prefetches and forced VIC reads for non-base addresses
 //
 // SDRAM refresh is ignored: PSRAM self-refreshes.
@@ -374,7 +374,7 @@ module psram_sdram #(
     assign cal_ready = cal_ready_s;
 
     // C64 base RAM occupies addr[24:16] == 0. Everything at 0x010000 and above
-    // remains in PSRAM (cartridge RAM/ROM, REU, TAP, HPS images).
+    // remains in PSRAM (cartridge RAM/ROM, REU, HPS images).
     wire base_addr = (addr[24:16]  == 9'd0);
     wire base_pref = (pref_addr[24:16] == 9'd0);
 
