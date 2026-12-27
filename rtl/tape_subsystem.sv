@@ -12,7 +12,9 @@
 //
 // The actual SDRAM read port remains owned by c64.sv.  This module exposes
 // tap_play_addr; c64.sv keeps using that address for the existing SDRAM TAP
-// prefetch cycle and feeds the returned byte back through sdram_data.
+// prefetch cycle and feeds the returned byte back through sdram_data. On the
+// Chameleon96 the PSRAM has no fixed latency: tap_fetch asks for the byte at
+// tap_play_addr, and tap_valid marks its arrival.
 // ============================================================================
 
 module tape_subsystem (
@@ -31,9 +33,15 @@ module tape_subsystem (
 	input         load_tap,
 	output        ioctl_wait,
 
+`ifdef MISTER_CHAMELEON96
+	output        tap_fetch,
+	input         tap_valid,      // only for the byte at tap_play_addr
+	input   [7:0] tap_data,
+`else
 	// Existing SDRAM TAP prefetch timing/data from top-level
 	input         io_cycle,
 	input   [7:0] sdram_data,
+`endif
 
 	// OSD/key transport controls. Inputs are pulses except counter_enable.
 	input         cmd_play,
@@ -181,13 +189,35 @@ tape_counter #(.ABS_MAX(8191)) tape_counter
 // Pulses used to keep the C1530 FIFO aligned with seek operations.
 reg        tape_seek_reset = 1'b0;
 
-reg  [1:0] tap_wrreq;
 wire       tap_wrfull;
 reg        tape_end;
 
+`ifdef MISTER_CHAMELEON96
+assign     tap_fetch = tap_loaded & ~tap_reset & ~tape_winding & ~tap_map_update & ~tap_map_update_d &
+                       ~tape_seek_reset & ~tap_wrfull & ~tap_at_end;
+wire       fifo_wrreq = tap_fetch & tap_valid;
+wire [7:0] fifo_data = tap_data;
+localparam [24:0] SEEK_BACK = 25'd20; // the header, no byte is queued after a seek
+
+// The player reads some bytes faster than they arrive: it waits for a full FIFO
+reg        tap_filling;
 always @(posedge clk) begin
+	if (tap_reset | tape_seek_reset)     tap_filling <= 1'b1;
+	else if (tap_wrfull | tap_at_end)    tap_filling <= 1'b0;
+end
+`else
+reg  [1:0] tap_wrreq;
+wire       fifo_wrreq = tap_wrreq[1];
+wire [7:0] fifo_data = sdram_data;
+wire       tap_filling = 1'b0;
+localparam [24:0] SEEK_BACK = 25'd21;
+`endif
+
+always @(posedge clk) begin
+`ifndef MISTER_CHAMELEON96
 	reg io_cycleD;
 	reg read_cyc;
+`endif
 	reg cmd_ff_d, cmd_rew_d, cmd_play_d, cmd_stop_d;
 	
 	cmd_ff_d <= cmd_ff;
@@ -195,18 +225,27 @@ always @(posedge clk) begin
 	cmd_play_d <= cmd_play;
 	cmd_stop_d <= cmd_stop;
 
+`ifndef MISTER_CHAMELEON96
 	io_cycleD <= io_cycle;
 	tap_wrreq <= tap_wrreq << 1;
+`endif
 	tap_map_update_d <= tap_map_update;
 	tap_map_update <= 1'b0;
 	tape_seek_reset <= 1'b0;
 
 	if (tap_reset) begin
 		// c1530 requires one more byte at the end due to FIFO early check.
+`ifdef MISTER_CHAMELEON96
+		// A tape of 4 MB or more does not fit in the PSRAM
+		tap_last_addr_r <= (tap_download && !ioctl_addr[24:22]) ? ioctl_addr + 2'd2 : 25'd0;
+`else
 		tap_last_addr_r <= tap_download ? ioctl_addr + 2'd2 : 25'd0;
+`endif
 		tap_play_addr_r <= 25'd0;
 		cass_sense      <= tape_autoplay_off | ~tap_download;
+`ifndef MISTER_CHAMELEON96
 		read_cyc        <= 1'b0;
+`endif
 		tape_ff         <= 1'b0;
 		tape_rew        <= 1'b0;
 		tap_map_rdaddr  <= 13'd0;
@@ -245,7 +284,9 @@ always @(posedge clk) begin
 		if (!tape_autounload_off && (tc_abs_count + 1'b1 >= tap_map_max) && !cass_sense) tape_end <= 1;
 
 		if (tape_winding) begin
+`ifndef MISTER_CHAMELEON96
 			read_cyc <= 1'b0;
+`endif
 			if (tc_wind_step) begin
 				if (tape_ff && (tc_abs_count + 1'b1 < tap_map_max)) begin
 					tap_map_rdaddr <= tc_abs_count + 1'b1;
@@ -256,6 +297,9 @@ always @(posedge clk) begin
 				end
 			end
 		end else begin
+`ifdef MISTER_CHAMELEON96
+			if (fifo_wrreq) tap_play_addr_r <= tap_play_addr_r + 1'b1;
+`else
 			// Normal playback.  c64.sv already points the SDRAM TAP prefetch at
 			// tap_play_addr_r; sdram_data is valid on the matching later phase.
 			if (~io_cycle & io_cycleD & ~tap_wrfull & tap_loaded & ~tap_at_end) read_cyc <= 1'b1;
@@ -264,14 +308,16 @@ always @(posedge clk) begin
 				read_cyc <= 1'b0;
 				tap_wrreq[0] <= 1'b1;
 			end
+`endif
 		end
 
 		// BRAM read latency compensation. c1530 always skips the 20-byte TAP
 		// header after a restart, and the SDRAM prefetch has already queued the
 		// next byte when the seek reset is asserted. Seek the feeder 21 bytes before
-		// the mapped token so playback resumes at the requested safe offset.
+		// the mapped token so playback resumes at the requested safe offset (20 on
+		// the Chameleon96, where no byte is queued).
 		if (tap_map_update_d) begin
-			tap_play_addr_r <= (tap_map_rddata > 25'd21) ? (tap_map_rddata - 25'd21) : 25'd0;
+			tap_play_addr_r <= (tap_map_rddata > SEEK_BACK) ? (tap_map_rddata - SEEK_BACK) : 25'd0;
 			tape_seek_reset <= 1'b1;
 		end
 	end
@@ -283,14 +329,14 @@ c1530 c1530
 	.restart_tape(tap_reset | tape_seek_reset),
 	.wav_mode(1'b0),
 	.tap_version(tap_version),
-	.host_tap_in(sdram_data),
-	.host_tap_wrreq(tap_wrreq[1]),
+	.host_tap_in(fifo_data),
+	.host_tap_wrreq(fifo_wrreq),
 	.tap_fifo_wrfull(tap_wrfull),
 	.tap_fifo_error(cass_finish),
 	.cass_read(cass_read),
 	.cass_write(cass_write),
 	.cass_motor(cass_motor),
-	.cass_sense(cass_sense),
+	.cass_sense(cass_sense | tap_filling),
 	.cass_run(cass_run)
 );
 

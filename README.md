@@ -85,6 +85,8 @@ In OSD->Hardware page you can choose Boot Cartridge, so every time a core is loa
 ### C1530 and tape support
 In OSD->Load *.TAP and choose a TAP file. When a TAP is mounted, on OSD all the commands for managing the C1530 will appear and the keyboard shortcuts will also be enabled. For show counter on display (HDMI and CRT), enable Tape Counter on OSD and save settings. 
 
+On the Chameleon96 the TAP file has to be smaller than 4 MB.
+
 ### Parallel Cable
 
 A parallel disk cable allows much faster loading with DolphinDOS or SpeedDOS. The cable, RS232 modems, and extra joystick adapters share the C64 User Port, so they generally cannot use it at the same time. The core has a smart auto mode, which allows limited sharing: select **OSD->Drives->Parallel Cable** to control how the disk cable shares the C64 User Port with RS232 and extra joysticks:
