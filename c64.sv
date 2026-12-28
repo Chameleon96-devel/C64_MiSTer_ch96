@@ -696,6 +696,16 @@ reg        inj_meminit = 0;
 wire       io_cycle;
 reg        io_cycle_ce;
 reg        io_cycle_we;
+`ifdef MISTER_CHAMELEON96
+// The PSRAM returns the byte of the tape some cycles later. A request can be
+// lost to the cartridge, so it is repeated if there is no answer in 128 clocks.
+reg        io_cycle_tap = 0;
+reg  [6:0] tap_busy = 0;
+wire       tap_fetch;
+wire       tap_valid;
+wire [24:0] tap_valid_addr;
+wire  [7:0] tap_valid_data;
+`endif
 reg [24:0] io_cycle_addr;
 reg  [7:0] io_cycle_data;
 
@@ -725,8 +735,22 @@ always @(posedge clk_sys) begin
 	io_cycleD <= io_cycle;
 	cart_hdr_wr <= 0;
 	
+`ifdef MISTER_CHAMELEON96
+	if (tap_valid) tap_busy <= 0;
+	else if (tap_busy) tap_busy <= tap_busy - 1'd1;
+`endif
+
 	if (~io_cycle & io_cycleD) begin
+`ifdef MISTER_CHAMELEON96
+		io_cycle_ce <= ioctl_req_wr | ioctl_req_rd;
+		if (~ioctl_req_wr & ~ioctl_req_rd & tap_fetch & !tap_busy) begin
+			io_cycle_ce <= 1;
+			io_cycle_tap <= 1;
+			tap_busy <= '1;
+		end
+`else
 		io_cycle_ce <= 1;
+`endif
 		io_cycle_we <= 0;
 		io_cycle_addr <= tap_play_addr + TAP_ADDR;
 		if (ioctl_req_wr) begin
@@ -746,6 +770,9 @@ always @(posedge clk_sys) begin
 	end
 	
 	if (io_cycle) {io_cycle_ce, io_cycle_we, ioctl_rd_en} <= 0;
+`ifdef MISTER_CHAMELEON96
+	if (io_cycle) io_cycle_tap <= 0;
+`endif
 
 	if (ioctl_rd) begin
 		if(ioctl_addr == 0) ioctl_load_addr <= CRT_ADDR;
@@ -800,7 +827,11 @@ always @(posedge clk_sys) begin
 		
 		if (load_tap) begin
 			if (ioctl_addr == 0)  ioctl_load_addr <= TAP_ADDR;
+`ifdef MISTER_CHAMELEON96
+			if (!ioctl_addr[24:22]) ioctl_req_wr <= 1; // 4 MB up to the end of the PSRAM
+`else
 			ioctl_req_wr <= 1;
+`endif
 		end
 
 		if (load_reu) begin
@@ -1018,6 +1049,11 @@ psram_sdram psram_sdram
 	.ce(mem_ce),
 	.we(mem_we),
 	.refresh(refresh),
+
+	.tap_rd(io_cycle & ~cart_mem_req & io_cycle_tap),
+	.tap_valid(tap_valid),
+	.tap_addr(tap_valid_addr),
+	.tap_data(tap_valid_data),
 
 	.pref_vic(pref_vic_q),
 	.pref_vc(pref_vc_q),
@@ -1798,8 +1834,14 @@ tape_subsystem tape
 	.load_tap(load_tap),
 	.ioctl_wait(tape_ioctl_wait),
 
+`ifdef MISTER_CHAMELEON96
+	.tap_fetch(tap_fetch),
+	.tap_valid(tap_valid && tap_valid_addr == tap_play_addr + TAP_ADDR),
+	.tap_data(tap_valid_data),
+`else
 	.io_cycle(io_cycle),
 	.sdram_data(sdram_data),
+`endif
 
 	.cmd_play(status[7] | tape_play),
 	.cmd_stop(status[95] | tape_key_stop),

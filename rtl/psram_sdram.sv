@@ -258,6 +258,12 @@ module psram_sdram #(
     input                we,
     input                refresh,   // unused: PSRAM self-refreshes
 
+    // ---- TAP reads: the byte comes later, with tap_valid, and not on dout ----
+    input                tap_rd,    // the read of this ce is for the tape
+    output reg           tap_valid,
+    output reg    [24:0] tap_addr,
+    output reg    [7:0]  tap_data,
+
     // ---- early prefetch strobes from fpga64 (clk_ref domain) ----
     input                pref_vic,  // EXT1: VIC character-generator address
     input                pref_vc,   // CPU1: VIC video-matrix address
@@ -440,6 +446,12 @@ module psram_sdram #(
     wire ce_valid = ce & ce_armed & rst_n;
     wire ce_pos   = ce_valid & ~ce_d;
 
+    // The last TAP read posted. Its result is known by the address, as other
+    // forced reads can be in flight.
+    reg        tap_wait = 1'b0;
+    reg [24:0] tap_req_addr = 25'd0;
+    wire       tap_result = tap_wait && (res_f_addr == tap_req_addr);
+
     // Reads are never allowed to freeze the machine. A prefetch slot answers
     // its matching ce; a forced miss simply posts a PSRAM request and dout is
     // updated when that result returns. Base misses use the local BRAM below.
@@ -604,9 +616,16 @@ module psram_sdram #(
         rvc0 <= res_vc_tgl; rvc1 <= rvc0;
         rc0 <= res_c_tgl;  rc1 <= rc0;
 
+        tap_valid <= force_done_pulse && tap_result;
         if (force_done_pulse) begin
-            forced_data <= res_f_data;
-            core_dout   <= res_f_data;
+            if (tap_result) begin
+                tap_wait <= 1'b0;
+                tap_addr <= res_f_addr;
+                tap_data <= res_f_data;
+            end else begin
+                forced_data <= res_f_data;
+                core_dout   <= res_f_data;
+            end
         end
 
         if (init || !cal_ready_s) begin
@@ -614,6 +633,8 @@ module psram_sdram #(
             ce_armed <= 1'b1;
             host_req_a <= 1'b0;
             host_req_b <= 1'b0;
+            tap_valid <= 1'b0;
+            tap_wait <= 1'b0;
             core_dout <= 8'hFF;
             res_f_tgl <= 1'b0; res_v_tgl <= 1'b0;
             res_vc_tgl <= 1'b0; res_c_tgl <= 1'b0;
@@ -656,7 +677,11 @@ module psram_sdram #(
             ce_d <= ce_valid;
 
             if (ce_pos && cal_ready_s) begin
-                if (!we && pv_hit) core_dout <= pv_data;
+                if (tap_rd) begin
+                    tap_wait <= 1'b1;
+                    tap_req_addr <= addr;
+                end
+                else if (!we && pv_hit) core_dout <= pv_data;
                 else if (!we && pvc_hit) core_dout <= pvc_data;
                 else if (!we && pc_hit) core_dout <= pc_data;
 
@@ -672,8 +697,8 @@ module psram_sdram #(
                             host_we_b <= 1'b1; host_req_b <= 1'b1;
                         end
                     end
-                end else if (!prefetch_hit && !base_addr) begin
-                    if (forced_vic) begin
+                end else if (tap_rd || (!prefetch_hit && !base_addr)) begin
+                    if (forced_vic && !tap_rd) begin
                         host_addr_b <= addr; host_din_b <= 8'd0;
                         host_we_b <= 1'b0; host_req_b <= 1'b1;
                     end else begin
