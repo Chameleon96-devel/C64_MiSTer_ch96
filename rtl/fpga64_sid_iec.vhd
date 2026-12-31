@@ -268,6 +268,9 @@ signal vicBus       : unsigned(7 downto 0);
 signal vicDi        : unsigned(7 downto 0);
 signal vicDiAec     : unsigned(7 downto 0);
 signal vicAddr      : unsigned(15 downto 0);
+signal vicAddrFrom  : unsigned(13 downto 0);
+signal vicAddrTo    : unsigned(13 downto 0);
+signal vicFetchMix  : std_logic;
 signal pref_vic_s   : std_logic;
 signal pref_vc_s    : std_logic;
 signal pref_cpu_s   : std_logic;
@@ -510,6 +513,9 @@ port map (
 	cpuAddr => cpuAddr,
 	cpuData => cpuDo,
 	vicAddr => vicAddr,
+	vicAddrFrom => vicAddrFrom,
+	vicAddrTo => vicAddrTo,
+	vicFetchMix => vicFetchMix,
 	vicData => vicData,
 	sidData => sid_do,
 	colorData => colorData,
@@ -634,6 +640,9 @@ port map (
 	do => vicData,
 
 	vicAddr => vicAddr(13 downto 0),
+	vicAddrFrom => vicAddrFrom,
+	vicAddrTo => vicAddrTo,
+	vicFetchMix => vicFetchMix,
 	addrValid => aec,
 	
 	hsync => hSync,
@@ -882,7 +891,9 @@ port map (
 cass_motor <= cpuIO(5);
 cass_write <= cpuIO(3);
 
-ramDout <= cpuDo;
+-- A CPU write to $0000/$0001 goes into the 6510's port; the 6510 does not drive the data bus, but RAM is
+-- still selected and written, with what the bus holds from phi1: the VIC-II's fetch (lastVicDi).
+ramDout <= lastVicDi when cpuAddr(15 downto 1) = 0 and dma_active = '0' else cpuDo;
 ramAddr <= systemAddr;
 ramWE   <= systemWe when sysCycle >= CYCLE_CPU0 else '0';
 ramCE   <= cs_ram when sysCycle = CYCLE_VIC0 or cpu_cyc = '1' else '0';
